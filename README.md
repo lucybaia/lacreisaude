@@ -348,6 +348,7 @@ Legenda: ✅ implementado no código · 📐 arquitetado no Terraform/README (ap
 - ✅ Usuário não-root com UID fixo (`10001`); o código pertence ao root e é só leitura para a aplicação
 - ✅ Compatível com **filesystem somente leitura** (só `/tmp` gravável) e `--cap-drop ALL`, validado no smoke test do CI
 - ✅ `apt-get upgrade` no build para pegar patches de segurança da base
+- ✅ Sem `pip`/`setuptools` na imagem final: nada pode ser instalado no container em runtime
 - ✅ `HEALTHCHECK` no Dockerfile; Gunicorn como PID 1 em forma exec (recebe SIGTERM e faz graceful shutdown)
 - ✅ Trivy na imagem: falha o build com CVE crítica/alta corrigível
 - 📐 ECR com tags imutáveis, scan on push e criptografia KMS
@@ -414,7 +415,7 @@ O SNS envia e-mail. Para **Slack**, basta adicionar o AWS Chatbot (Amazon Q Deve
 
 ### Erros encontrados e como resolvi
 
-Os itens 1, 2, 3 e 7 aconteceram de fato durante o desenvolvimento. Os itens 4, 5 e 6 foram problemas antecipados ao combinar usuário não-root, FS read-only e ALB, e tratados antes de aparecerem.
+Os itens 1, 2, 3, 7 e 8 aconteceram de fato durante o desenvolvimento. Os itens 4, 5 e 6 foram problemas antecipados ao combinar usuário não-root, FS read-only e ALB, e tratados antes de aparecerem.
 
 | # | Problema | Causa | Solução |
 |---|---|---|---|
@@ -425,6 +426,7 @@ Os itens 1, 2, 3 e 7 aconteceram de fato durante o desenvolvimento. Os itens 4, 
 | 5 | O health check do ALB receberia `301` e marcaria as tasks como não saudáveis | `SECURE_SSL_REDIRECT=True` redireciona qualquer requisição HTTP, inclusive a do ALB (que fala HTTP interno) | `SECURE_REDIRECT_EXEMPT` para `/health`, coberto por teste |
 | 6 | `python:3.13-slim` não tem `curl` para o `HEALTHCHECK` | Imagem enxuta | Health check em Python puro (`urllib`), sem instalar pacotes extras |
 | 7 | Um SHA de action escrito de memória estava errado | A IA sugeriu um SHA antigo (ver seção 11) | Todos os SHAs conferidos com `git ls-remote` nos repositórios oficiais |
+| 8 | Na primeira execução do CI, o Trivy reprovou a imagem com 5 CVEs HIGH (`urllib3`, `msgpack`, `setuptools`) | Nenhuma vinha das nossas dependências: eram cópias **embutidas no pip** (no venv e na imagem base). O pip não é usado em runtime, mas estava na imagem | Remover o pip do venv no estágio builder, e pip/setuptools/ensurepip da imagem final. O scan mostrou o valor de ter um gate bloqueante: o problema apareceu antes de qualquer deploy |
 
 ### Decisões técnicas
 

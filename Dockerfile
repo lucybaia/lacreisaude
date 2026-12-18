@@ -13,7 +13,11 @@ RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 COPY requirements.txt .
-RUN pip install --upgrade pip && pip install -r requirements.txt
+# Depois de instalar, remove o pip do venv: ele não é usado em runtime e embute cópias
+# próprias de urllib3/msgpack que o Trivy acusava com CVEs.
+RUN pip install --upgrade pip \
+    && pip install -r requirements.txt \
+    && pip uninstall -y pip
 
 # ======================================================================================
 # Estágio 2 (runtime): imagem enxuta, só com o venv e o código da aplicação.
@@ -33,11 +37,15 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PORT=8000
 
 # Usuário sem privilégios, UID fixo (facilita políticas de segurança no orquestrador).
+# Também remove pip/setuptools da imagem base e os wheels do ensurepip: ninguém instala
+# pacotes no container em runtime, e menos pacotes = menos CVEs e menor superfície.
 RUN groupadd --system --gid 10001 app \
     && useradd --system --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app \
     && apt-get update \
     && apt-get upgrade -y --no-install-recommends \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && (python -m pip uninstall -y pip setuptools wheel || true) \
+    && rm -rf /usr/local/lib/python3.13/ensurepip /usr/local/bin/pip*
 
 COPY --from=builder /opt/venv /opt/venv
 
