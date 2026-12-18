@@ -1,0 +1,7 @@
+# Copie para terraform.tfvars (ignorado pelo Git) e preencha.
+aws_region           = "us-east-1"
+github_repository    = "seu-usuario/lacrei-devops-challenge"
+domain_name          = "api.seu-dominio.com.br"
+certificate_arn      = "arn:aws:acm:us-east-1:000000000000:certificate/xxxxxxxx"
+alarm_email          = "alertas@seu-dominio.com.br"
+cors_allowed_origins = ["https://app.seu-dominio.com.br"]

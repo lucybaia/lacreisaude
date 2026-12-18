@@ -1,0 +1,123 @@
+name: Deploy (AWS ECS)
+
+# Deploy contínuo para produção depois que o CI passa na main.
+# Fica inativo até as variáveis do repositório serem configuradas (deploy é opcional no desafio).
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # OIDC: troca um token de curta duração por credenciais AWS temporárias
+
+# Nunca dois deploys ao mesmo tempo; o segundo espera (não cancela um deploy no meio).
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build, push para o ECR e deploy no ECS
+    if: >-
+      vars.AWS_DEPLOY_ROLE_ARN != '' &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Environment "production" com required reviewers = aprovação manual antes do deploy.
+    environment:
+      name: production
+      url: ${{ vars.APP_URL }}
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+      CONTAINER_NAME: app
+      # Em workflow_run, implanta exatamente o commit que passou no CI.
+      GIT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.GIT_SHA }}
+          persist-credentials: false
+
+      - name: Credenciais AWS via OIDC (sem access keys estáticas)
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-deploy-${{ github.run_id }}
+
+      - name: Login no ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@15fdc3795efecc68a4aa05050ee88d5461c1e549 # v2.2.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build e push (tag = SHA do commit, imutável)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.GIT_SHA }}
+          build-args: APP_VERSION=${{ env.GIT_SHA }}
+          provenance: true
+          sbom: true
+          cache-from: type=gha
+
+      - name: Registrar nova revisão da Task Definition
+        id: taskdef
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.GIT_SHA }}
+        run: |
+          CURRENT_ARN=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          echo "Revisão atual (alvo de rollback): $CURRENT_ARN"
+          echo "previous=$CURRENT_ARN" >> "$GITHUB_OUTPUT"
+
+          aws ecs describe-task-definition --task-definition "$CURRENT_ARN" --query taskDefinition \
+            | jq --arg IMG "$IMAGE" --arg NAME "$CONTAINER_NAME" --arg VER "$GIT_SHA" '
+                .containerDefinitions |= map(
+                  if .name == $NAME then
+                    .image = $IMG
+                    | .environment = ([.environment[]? | select(.name != "APP_VERSION")]
+                                      + [{name: "APP_VERSION", value: $VER}])
+                  else . end)
+                | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                      .compatibilities, .registeredAt, .registeredBy)' > taskdef.json
+
+          NEW_ARN=$(aws ecs register-task-definition --cli-input-json file://taskdef.json \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "Nova revisão: $NEW_ARN"
+          echo "new=$NEW_ARN" >> "$GITHUB_OUTPUT"
+
+      - name: Atualizar serviço e aguardar estabilizar
+        # O circuit breaker do ECS (infra/ecs.tf) faz rollback automático se as tasks novas
+        # não ficarem saudáveis no health check do ALB.
+        run: |
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" \
+            --task-definition "${{ steps.taskdef.outputs.new }}" > /dev/null
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+
+      - name: Verificar revisão em execução e smoke test via HTTPS
+        run: |
+          RUNNING=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          if [ "$RUNNING" != "${{ steps.taskdef.outputs.new }}" ]; then
+            echo "::error::O circuit breaker reverteu o deploy para $RUNNING"
+            exit 1
+          fi
+          curl -fsS --retry 5 --retry-delay 5 "${{ vars.APP_URL }}/health"
+
+      - name: Resumo
+        if: always()
+        run: |
+          {
+            echo "### Deploy"
+            echo "- Commit: \`$GIT_SHA\`"
+            echo "- Nova revisão: \`${{ steps.taskdef.outputs.new }}\`"
+            echo "- Revisão anterior (para rollback): \`${{ steps.taskdef.outputs.previous }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

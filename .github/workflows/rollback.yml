@@ -1,0 +1,64 @@
+name: Rollback (AWS ECS)
+
+# Rollback manual: aponta o serviço para uma revisão anterior da Task Definition.
+# A imagem antiga continua no ECR (tags imutáveis), então não há rebuild: leva segundos.
+on:
+  workflow_dispatch:
+    inputs:
+      task_definition:
+        description: "Revisão de destino (ex.: lacrei-api:12). Vazio = revisão imediatamente anterior."
+        required: false
+        type: string
+      reason:
+        description: "Motivo do rollback (fica registrado na auditoria)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    if: vars.AWS_DEPLOY_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+      TARGET: ${{ inputs.task_definition }}
+      REASON: ${{ inputs.reason }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-rollback-${{ github.run_id }}
+
+      - name: Descobrir revisão de destino
+        id: target
+        run: |
+          CURRENT=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          if [ -z "$TARGET" ]; then
+            FAMILY_REV=${CURRENT##*/}           # lacrei-api:13
+            FAMILY=${FAMILY_REV%%:*}
+            REV=${FAMILY_REV##*:}
+            TARGET="$FAMILY:$((REV - 1))"
+          fi
+          echo "Atual: $CURRENT -> destino: $TARGET"
+          echo "Motivo: $REASON (por ${{ github.actor }})"
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+
+      - name: Aplicar rollback
+        run: |
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" \
+            --task-definition "${{ steps.target.outputs.target }}" > /dev/null
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+          curl -fsS --retry 5 --retry-delay 5 "${{ vars.APP_URL }}/health"

@@ -1,0 +1,196 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Menor privilégio: o GITHUB_TOKEN só lê o repositório.
+permissions:
+  contents: read
+
+# Cancela execuções antigas do mesmo branch/PR (economiza minutos e evita fila).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.13"
+  IMAGE_NAME: lacrei-devops-challenge
+
+# Todas as actions de terceiros são fixadas por SHA de commit (tag em comentário),
+# para que uma tag reescrita no repositório da action não injete código no pipeline.
+jobs:
+  lint:
+    name: Lint (Ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Instalar Ruff
+        run: pip install "$(grep -E '^ruff==' requirements-dev.txt)"
+
+      - name: Ruff check
+        run: ruff check . --output-format=github
+
+      - name: Ruff format (verificação)
+        run: ruff format --check .
+
+  test:
+    name: Testes (pytest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Instalar dependências
+        run: pip install -r requirements-dev.txt
+
+      - name: Gerar SECRET_KEY efêmera para os testes
+        # Chave aleatória por execução: nada fixo no repositório nem nos logs.
+        run: |
+          KEY=$(python -c "import secrets; print(secrets.token_urlsafe(50))")
+          echo "::add-mask::$KEY"
+          echo "DJANGO_SECRET_KEY=$KEY" >> "$GITHUB_ENV"
+
+      - name: Django system checks (deploy)
+        working-directory: app
+        env:
+          DJANGO_ALLOWED_HOSTS: api.example.com
+        run: python manage.py check --deploy --fail-level WARNING
+
+      - name: Pytest + cobertura
+        run: pytest --junitxml=reports/junit.xml --cov-report=xml:reports/coverage.xml
+
+      - name: Publicar relatórios de teste
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: reports/
+          retention-days: 7
+
+  security-scan:
+    name: Scan do repositório (Trivy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Bloqueante: segredos vazados e dependências com CVE crítica/alta corrigível.
+      - name: Trivy - segredos e dependências
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          trivyignores: .trivyignore
+
+      # Informativo: más configurações em Dockerfile e Terraform. Alguns achados são riscos
+      # aceitos e documentados no README (ex.: ALB público, egress 443 para a internet).
+      - name: Trivy - misconfig (Dockerfile e Terraform)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: CRITICAL,HIGH,MEDIUM
+          exit-code: "0"
+          skip-setup-trivy: true
+
+  docker:
+    name: Build, smoke test e scan da imagem
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [lint, test]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build da imagem
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false # a publicação no ECR acontece no workflow de deploy
+          load: true
+          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          build-args: APP_VERSION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test do container (hardening de runtime)
+        run: |
+          docker run -d --name app -p 8000:8000 \
+            --read-only --tmpfs /tmp \
+            --cap-drop ALL --security-opt no-new-privileges \
+            -e DJANGO_SECRET_KEY="$(openssl rand -base64 48)" \
+            -e DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1 \
+            "$IMAGE_NAME:$GITHUB_SHA"
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://localhost:8000/health; then echo; break; fi
+            sleep 1
+          done
+          curl -fsS http://localhost:8000/health | grep -q '"status": "ok"'
+
+          uid=$(docker exec app id -u)
+          echo "Container roda com UID=$uid"
+          test "$uid" != "0"
+
+      - name: Logs do container
+        if: always()
+        run: docker logs app || true
+
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+          trivyignores: .trivyignore
+
+  terraform:
+    name: Terraform (fmt + validate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+
+      - run: terraform fmt -check -recursive
+      # -backend=false: valida sem credenciais AWS e sem tocar em estado remoto.
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate

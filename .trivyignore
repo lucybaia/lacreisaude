@@ -1,0 +1,3 @@
+# Exceções do Trivy. Toda entrada precisa de justificativa e data de revisão.
+# Exemplo:
+# CVE-0000-00000  # sem correção upstream; não explorável aqui; revisar em 2027-03-01

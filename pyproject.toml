@@ -1,0 +1,31 @@
+[project]
+name = "lacrei-devops-challenge"
+version = "1.0.0"
+description = "API Django simples com /health, containerizada e com pipeline CI/CD seguro"
+requires-python = ">=3.13"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+extend-exclude = ["infra"]
+
+[tool.ruff.lint]
+# E/F: erros básicos | I: imports | B: bugs prováveis | S: segurança (bandit)
+# UP: sintaxe moderna | DJ: boas práticas Django | SIM: simplificações
+select = ["E", "F", "I", "B", "S", "UP", "DJ", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# assert é o padrão do pytest; senhas fictícias em testes são esperadas
+"tests/**" = ["S101", "S105", "S106"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["core", "health"]
+
+[tool.pytest.ini_options]
+DJANGO_SETTINGS_MODULE = "core.settings"
+pythonpath = ["app"]
+testpaths = ["tests"]
+addopts = "-ra --cov=app --cov-report=term-missing --cov-fail-under=90"
+
+[tool.coverage.run]
+omit = ["app/manage.py"]

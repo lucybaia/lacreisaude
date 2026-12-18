@@ -1,0 +1,4 @@
+# Dependências de produção (versões fixas para builds reprodutíveis)
+Django==5.2.20
+django-cors-headers==4.9.0
+gunicorn==27.0.1

@@ -1,0 +1,31 @@
+# Nunca enviar segredos ou histórico para o contexto de build
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+.github
+
+# Ambientes e caches locais
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.coverage
+htmlcov
+coverage.xml
+
+# Dados locais
+*.sqlite3
+
+# Não fazem parte da imagem
+infra
+tests
+docs
+*.md
+Dockerfile
+.dockerignore
+.idea
+.vscode
